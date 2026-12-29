@@ -1,5 +1,7 @@
 package com.dynamo.transport;
 
+import com.dynamo.storage.VersionedValue;
+
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -25,5 +27,21 @@ public class NodeClient {
 
             return MessageFramer.readMessage(in);
         }
+    }
+
+    public Response get(String host, int port, String key) throws IOException {
+        String request = RequestCodec.encodeGet(key);
+
+        String response = send(host, port, request);
+
+        return ResponseCodec.decodeResponse(response);
+    }
+
+    public Response put(String host, int port, String key, VersionedValue value) throws IOException{
+        String request = RequestCodec.encodePut(key, value);
+
+        String response = send(host, port, request);
+
+        return ResponseCodec.decodeResponse(response);
     }
 }

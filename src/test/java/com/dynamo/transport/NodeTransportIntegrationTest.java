@@ -64,11 +64,11 @@ class NodeTransportIntegrationTest {
     }
 
     private Response get(String key) throws IOException {
-        return ResponseCodec.decodeResponse(send(RequestCodec.encodeGet(key)));
+        return client.get(loopback.getHostAddress(), listener.getLocalPort(), key);
     }
 
     private Response put(String key, VersionedValue value) throws IOException {
-        return ResponseCodec.decodeResponse(send(RequestCodec.encodePut(key, value)));
+        return client.put(loopback.getHostAddress(), listener.getLocalPort(), key, value);
     }
 
     @Test
