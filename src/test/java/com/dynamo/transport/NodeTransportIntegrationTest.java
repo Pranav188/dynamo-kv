@@ -1,5 +1,6 @@
 package com.dynamo.transport;
 
+import com.dynamo.storage.VersionedValue;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,8 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
@@ -55,9 +58,60 @@ class NodeTransportIntegrationTest {
     @Test
     void exchangesFramedRequestsOverNewConnections() throws IOException {
         assertEquals("PONG", send("PING"));
-        assertEquals("UNKNOWN_COMMAND", send(""));
-        assertEquals("UNKNOWN_COMMAND", send("PING\n🔥"));
+        assertEquals("ERROR|INVALID_REQUEST", send(""));
+        assertEquals("ERROR|INVALID_REQUEST", send("PING\n🔥"));
         assertEquals("PONG", send("PING"));
+    }
+
+    private Response get(String key) throws IOException {
+        return ResponseCodec.decodeResponse(send(RequestCodec.encodeGet(key)));
+    }
+
+    private Response put(String key, VersionedValue value) throws IOException {
+        return ResponseCodec.decodeResponse(send(RequestCodec.encodePut(key, value)));
+    }
+
+    @Test
+    void readsVersionFromAnotherConnection() throws IOException {
+        var value = new VersionedValue("प्रणव|🔥\n", Map.of("A", 1L));
+        assertEquals(new Response.NotFound(), get("user|1"));
+        assertEquals(new Response.Ok(), put("user|1", value));
+        assertEquals(new Response.Values(List.of(value)), get("user|1"));
+        assertEquals(new Response.NotFound(), get("user|2"));
+    }
+
+    @Test
+    void retriesAndStaleWritesPreserveLatestVersion() throws IOException {
+        var latest = new VersionedValue("new", Map.of("A", 2L));
+        assertEquals(new Response.Ok(), put("name", latest));
+        assertEquals(new Response.Ok(), put("name", latest));
+        assertEquals(new Response.Ok(), put("name", new VersionedValue("old", Map.of("A", 1L))));
+        assertEquals(new Response.Values(List.of(latest)), get("name"));
+    }
+
+    @Test
+    void rejectedWritesLeaveOriginalIntact() throws IOException {
+        var original = new VersionedValue("first", Map.of("A", 1L));
+        assertEquals(new Response.Ok(), put("name", original));
+        assertEquals(new Response.Error(Response.ErrorCode.VERSION_CONFLICT),
+                put("name", new VersionedValue("other", original.version())));
+        assertEquals("ERROR|INVALID_REQUEST", send("PUT|bmFtZQ==|YQ==|QQ==:-1"));
+        assertEquals(new Response.Values(List.of(original)), get("name"));
+    }
+
+    @Test
+    void concurrentClientsPreserveBothIndependentVersions() throws Exception {
+        var a = new VersionedValue("one", Map.of("A", 1L));
+        var b = new VersionedValue("two", Map.of("B", 1L));
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var first = executor.submit(() -> put("name", a));
+            var second = executor.submit(() -> put("name", b));
+            assertEquals(new Response.Ok(), first.get(5, TimeUnit.SECONDS));
+            assertEquals(new Response.Ok(), second.get(5, TimeUnit.SECONDS));
+        }
+        var values = assertInstanceOf(Response.Values.class, get("name")).values();
+        assertEquals(2, values.size());
+        assertTrue(values.containsAll(List.of(a, b)));
     }
 
     @Test
