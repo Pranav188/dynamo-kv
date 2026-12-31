@@ -13,7 +13,17 @@ public final class QuorumFailureException extends IllegalStateException {
 
     public QuorumFailureException(int required, int acknowledged,
                                   Map<String, Throwable> failures, Throwable cause) {
-        super("Write quorum failed: required " + required
+        this("Write", required, acknowledged, failures, cause);
+    }
+
+    static QuorumFailureException forRead(int required, int acknowledged,
+                                          Map<String, Throwable> failures, Throwable cause) {
+        return new QuorumFailureException("Read", required, acknowledged, failures, cause);
+    }
+
+    private QuorumFailureException(String operation, int required, int acknowledged,
+                                   Map<String, Throwable> failures, Throwable cause) {
+        super(operation + " quorum failed: required " + required
                 + ", acknowledged " + acknowledged
                 + ", failed nodes " + failures.keySet(), cause);
         this.required = required;

@@ -10,7 +10,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -129,5 +131,74 @@ class CoordinatorTest {
         assertEquals(2, quorum.failures().size());
         quorum.failures().forEach((id, cause) ->
                 assertEquals("offline 900" + id.substring(4), cause.getMessage()));
+    }
+
+    // The third replica stays pending until the test releases it.
+    private CompletableFuture<Response> read(Response first, Response second) {
+        return coordinator(2, new NodeClient() {
+            @Override
+            public Response get(String host, int port, String key) throws IOException {
+                started.countDown();
+                if (port == 9001) return first;
+                if (port == 9002) return second;
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                throw new IOException("offline");
+            }
+        }).get("key");
+    }
+
+    @org.junit.jupiter.api.AfterEach
+    void releasePendingReplica() {
+        release.countDown();
+    }
+
+    @Test
+    void missingReplicaCountsTowardsReadQuorum() throws Exception {
+        var found = new Response.Values(List.of(value));
+        var result = read(found, new Response.NotFound());
+        assertTrue(started.await(1, TimeUnit.SECONDS));
+        assertEquals(found, result.get(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void twoMissingRepliesReturnNotFound() throws Exception {
+        var missing = new Response.NotFound();
+        assertEquals(missing, read(missing, missing).get(1, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void dropsStaleVersionAndKeepsConcurrentSibling() throws Exception {
+        var newer = new VersionedValue("new", Map.of("A", 2L));
+        var sibling = new VersionedValue("other", Map.of("B", 1L));
+        var result = read(new Response.Values(List.of(value, sibling)),
+                new Response.Values(List.of(newer)));
+        var found = assertInstanceOf(Response.Values.class, result.get(1, TimeUnit.SECONDS));
+        assertEquals(2, found.values().size());
+        assertEquals(Set.of(newer, sibling), Set.copyOf(found.values()));
+    }
+
+    @Test
+    void multipleVersionsFromOneReplicaStillCountAsOneReply() {
+        var sibling = new VersionedValue("other", Map.of("B", 1L));
+        var result = read(new Response.Values(List.of(value, sibling)),
+                new Response.Error(Response.ErrorCode.VERSION_CONFLICT));
+        release.countDown();
+        var error = assertThrows(ExecutionException.class, () -> result.get(3, TimeUnit.SECONDS));
+        var failure = assertInstanceOf(QuorumFailureException.class, error.getCause());
+        assertTrue(failure.getMessage().startsWith("Read quorum failed"));
+        assertEquals(Set.of("node2", "node3"), failure.failures().keySet());
+    }
+
+    @Test
+    void conflictingValuesAtSameClockFailTheRead() {
+        var conflict = new VersionedValue("different", value.version());
+        var result = read(new Response.Values(List.of(value)), new Response.Values(List.of(conflict)));
+        var error = assertThrows(ExecutionException.class, () -> result.get(1, TimeUnit.SECONDS));
+        assertEquals(IllegalStateException.class, error.getCause().getClass());
     }
 }

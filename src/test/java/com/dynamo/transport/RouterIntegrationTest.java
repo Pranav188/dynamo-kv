@@ -17,6 +17,7 @@ import java.net.ServerSocket;
 import java.net.SocketException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -70,6 +71,80 @@ class RouterIntegrationTest {
                         client.get(node.host(), node.port(), "name"));
             }
         }
+    }
+
+    @Test
+    void quorumReadDiscardsStaleVersionWithOneReplicaOffline() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B")) {
+            try (var c = new Server("C")) {
+                // Leave C registered but offline.
+            }
+            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, 2));
+            var older = new VersionedValue("Pranav", Map.of("A", 1L));
+            var newer = new VersionedValue("Rahul", Map.of("A", 2L));
+            putDirectly(a, older);
+            putDirectly(b, newer);
+
+            assertEquals(new Response.Values(List.of(newer)),
+                    coordinator.get("name").get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void quorumReadPreservesConcurrentSiblingsAndCountsMissingReplica() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
+            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 3, 2));
+            var left = new VersionedValue("Rahul", Map.of("A", 2L));
+            var right = new VersionedValue("Aditya", Map.of("A", 1L, "C", 1L));
+            putDirectly(a, left);
+            putDirectly(b, right);
+
+            var reply = coordinator.get("name").get(5, TimeUnit.SECONDS);
+            var versions = assertInstanceOf(Response.Values.class, reply).values();
+            assertEquals(2, versions.size());
+            assertEquals(Set.of(left, right), Set.copyOf(versions));
+            assertEquals(new Response.NotFound(), coordinator.get("missing").get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void quorumReadReportsBothOfflineReplicasInsteadOfReturningNotFound() throws Exception {
+        try (var a = new Server("A")) {
+            try (var b = new Server("B"); var c = new Server("C")) {
+                // Only A will be able to answer.
+            }
+            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, 2));
+            var read = coordinator.get("name");
+            var failure = assertThrows(ExecutionException.class, () -> read.get(5, TimeUnit.SECONDS));
+            var quorum = assertInstanceOf(QuorumFailureException.class, failure.getCause());
+            assertEquals(2, quorum.required());
+            assertEquals(Set.of("B", "C"), quorum.failures().keySet());
+            quorum.failures().values().forEach(error -> assertInstanceOf(IOException.class, error));
+        }
+    }
+
+    @Test
+    void silentReplicaFailsReadAtRpcDeadline() throws Exception {
+        var address = InetAddress.getLoopbackAddress();
+        try (var silent = new ServerSocket(0, 1, address)) {
+            silent.setSoTimeout(3000);
+            ring.addNode("A");
+            membership.addNode(new NodeInfo("A", address.getHostAddress(), silent.getLocalPort()));
+            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(1, 1, 1));
+            var read = coordinator.get("name");
+            try (var peer = silent.accept()) {
+                peer.setSoTimeout(3000);
+                assertEquals(RequestCodec.encodeGet("name"),
+                        MessageFramer.readMessage(new DataInputStream(peer.getInputStream())));
+                var failure = assertThrows(ExecutionException.class, () -> read.get(4, TimeUnit.SECONDS));
+                var quorum = assertInstanceOf(QuorumFailureException.class, failure.getCause());
+                assertInstanceOf(TimeoutException.class, quorum.failures().get("A"));
+            }
+        }
+    }
+
+    private void putDirectly(Server server, VersionedValue value) throws IOException {
+        assertEquals(new Response.Ok(), client.put(server.info.host(), server.info.port(), "name", value));
     }
 
     @Test

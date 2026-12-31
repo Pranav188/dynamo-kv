@@ -3,6 +3,7 @@ package com.dynamo.replication;
 import com.dynamo.cluster.ClusterMembership;
 import com.dynamo.cluster.NodeInfo;
 import com.dynamo.partition.Partitioner;
+import com.dynamo.storage.VersionReconciler;
 import com.dynamo.storage.VersionedValue;
 import com.dynamo.transport.NodeClient;
 import com.dynamo.transport.Response;
@@ -60,12 +61,32 @@ public class Coordinator {
         }, executor).orTimeout(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
+    private CompletableFuture<Response> sendAsyncGet(NodeInfo node, String key) {
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                return client.get(node.host(), node.port(), key);
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+        }, executor).orTimeout(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
     public CompletableFuture<Response> put(String key, VersionedValue value) {
         List<NodeInfo> replicas = resolveReplicas(key);
 
         WriteQuorum quorum = new WriteQuorum();
         for (NodeInfo node : replicas) {
             sendAsyncPut(node, key, value).whenComplete((response, error) ->
+                    quorum.record(node.id(), response, error));
+        }
+        return quorum.result;
+    }
+
+    public CompletableFuture<Response> get(String key) {
+        List<NodeInfo> replicas = resolveReplicas(key);
+        ReadQuorum quorum = new ReadQuorum();
+        for (NodeInfo node : replicas) {
+            sendAsyncGet(node, key).whenComplete((response, error) ->
                     quorum.record(node.id(), response, error));
         }
         return quorum.result;
@@ -94,6 +115,56 @@ public class Coordinator {
             if (config.n() - failures.size() < config.w()) {
                 result.completeExceptionally(new QuorumFailureException(
                         config.w(), successes, failures, cause));
+            }
+        }
+    }
+
+    private final class ReadQuorum {
+
+        private final CompletableFuture<Response> result = new CompletableFuture<>();
+
+        private final Map<String, Throwable> failures = new HashMap<>();
+
+        private List<VersionedValue> versions = List.of();
+
+        private int successes;
+
+        private synchronized void record(String nodeId, Response response, Throwable error) {
+
+            if (result.isDone()) {
+                return;
+            }
+
+            if (error == null && response instanceof Response.Values values) {
+                try {
+                    for (VersionedValue value : values.values()) {
+                        versions = VersionReconciler.reconcile(versions, value);
+                    }
+                } catch (IllegalStateException e) {
+                    result.completeExceptionally(e);
+                    return;
+                }
+
+                successes++;
+            } else if (error == null && response instanceof Response.NotFound) {
+                successes++;
+            } else {
+                Throwable cause = failureCause(response, error);
+                failures.put(nodeId, cause);
+
+                if (config.n() - failures.size() < config.r()) {
+                    result.completeExceptionally(
+                            QuorumFailureException.forRead(config.r(), successes, failures, cause));
+                }
+                return;
+            }
+
+            if (successes >= config.r()) {
+                if (versions.isEmpty()) {
+                    result.complete(new Response.NotFound());
+                } else {
+                    result.complete(new Response.Values(versions));
+                }
             }
         }
     }
