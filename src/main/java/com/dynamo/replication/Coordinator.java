@@ -3,24 +3,24 @@ package com.dynamo.replication;
 import com.dynamo.cluster.ClusterMembership;
 import com.dynamo.cluster.NodeInfo;
 import com.dynamo.partition.Partitioner;
+import com.dynamo.storage.VectorClock;
 import com.dynamo.storage.VersionReconciler;
 import com.dynamo.storage.VersionedValue;
 import com.dynamo.transport.NodeClient;
 import com.dynamo.transport.Response;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Objects;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class Coordinator {
 
+    private final String localNodeId;
+    private final AtomicLong localCounter = new AtomicLong(0);
     private final Partitioner partitioner;
     private final ClusterMembership membership;
     private final NodeClient client;
@@ -28,12 +28,42 @@ public class Coordinator {
     private final Executor executor = Thread::startVirtualThread;
     private static final long RPC_TIMEOUT_MS = 2000;
 
-    public Coordinator(Partitioner partitioner, ClusterMembership membership,
+    public Coordinator(String localNodeId, Partitioner partitioner, ClusterMembership membership,
                        NodeClient client, ReplicationConfig config) {
+        if (localNodeId == null || localNodeId.isBlank()) {
+            throw new IllegalArgumentException("Invalid local node ID");
+        }
+        this.localNodeId = localNodeId;
         this.partitioner = Objects.requireNonNull(partitioner);
         this.membership = Objects.requireNonNull(membership);
         this.client = Objects.requireNonNull(client);
         this.config = Objects.requireNonNull(config);
+    }
+
+    private Map<String, Long> nextVersion(Map<String, Long> context) {
+        Objects.requireNonNull(context, "Context cannot be null");
+
+        Map<String, Long> snapshot = Map.copyOf(context);
+
+        for (Map.Entry<String, Long> entry : snapshot.entrySet()) {
+            if (entry.getKey().isBlank()) {
+                throw new IllegalArgumentException("Node ID is invalid");
+            }
+            if (entry.getValue() < 0) {
+                throw new IllegalArgumentException("Version counters cannot be negative");
+            }
+        }
+
+        long incoming = snapshot.getOrDefault(localNodeId, 0L);
+
+        long next = localCounter.updateAndGet(current ->
+                Math.incrementExact(Math.max(current, incoming))
+        );
+
+        Map<String, Long> updated = new HashMap<>(snapshot);
+        updated.put(localNodeId, next);
+
+        return Map.copyOf(updated);
     }
 
     private List<NodeInfo> resolveReplicas(String key) {
@@ -71,15 +101,48 @@ public class Coordinator {
         }, executor).orTimeout(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
-    public CompletableFuture<Response> put(String key, VersionedValue value) {
+    public CompletableFuture<Response> put(
+            String key,
+            String value,
+            Map<String, Long> context) {
+
+        Objects.requireNonNull(key, "Key cannot be null");
+        Objects.requireNonNull(value, "Value cannot be null");
+        Objects.requireNonNull(context, "Context cannot be null");
+
         List<NodeInfo> replicas = resolveReplicas(key);
 
+        Map<String, Long> version = nextVersion(context);
+
+        VersionedValue versionedValue = new VersionedValue(value, version);
+
         WriteQuorum quorum = new WriteQuorum();
+
         for (NodeInfo node : replicas) {
-            sendAsyncPut(node, key, value).whenComplete((response, error) ->
-                    quorum.record(node.id(), response, error));
+            sendAsyncPut(node, key, versionedValue)
+                    .whenComplete((response, error) ->
+                            quorum.record(node.id(), response, error));
         }
+
         return quorum.result;
+    }
+
+    public CompletableFuture<Response> putResolved(String key, String value, List<VersionedValue> siblings) {
+        Objects.requireNonNull(siblings, "Siblings cannot be null");
+
+        if (siblings.isEmpty()) {
+            throw new IllegalArgumentException("Siblings arg cannot be empty");
+        }
+
+        List<Map<String, Long>> clocks = new ArrayList<>();
+
+        for (VersionedValue sibling : siblings) {
+            clocks.add(sibling.version());
+        }
+
+        Map<String, Long> context = VectorClock.merge(clocks);
+
+        return put(key, value, context);
     }
 
     public CompletableFuture<Response> get(String key) {

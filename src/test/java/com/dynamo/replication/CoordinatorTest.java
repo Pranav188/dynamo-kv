@@ -10,6 +10,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -31,14 +34,108 @@ class CoordinatorTest {
             ring.addNode(id);
             membership.addNode(new NodeInfo(id, "localhost", 9000 + i));
         }
-        return new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, w));
+        return new Coordinator("node1", ring, membership, client, new ReplicationConfig(3, 2, w));
+    }
+
+    @Test
+    void resolutionRequiresAtLeastOneSibling() {
+        var coordinator = coordinator(3, new NodeClient());
+        assertThrows(NullPointerException.class, () -> coordinator.putResolved("key", "v", null));
+        assertThrows(IllegalArgumentException.class, () -> coordinator.putResolved("key", "v", List.of()));
+    }
+
+    @Test
+    void concurrentWritesAllocateOneDistinctClockPerWriteAcrossAllReplicas() throws Exception {
+        int count = 64;
+        var gate = new CyclicBarrier(count);
+        var deliveries = new ConcurrentHashMap<String, Map<Integer, VersionedValue>>();
+        var coordinator = coordinator(3, new NodeClient() {
+            @Override
+            public Response put(String host, int port, String key, VersionedValue item) {
+                deliveries.computeIfAbsent(item.value(), ignored -> new ConcurrentHashMap<>())
+                        .put(port, item);
+                return new Response.Ok();
+            }
+        });
+        var context = Map.of("node1", 8L, "B", 4L);
+        try (var pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = new ArrayList<Future<Response>>();
+            for (int i = 0; i < count; i++) {
+                String payload = "write-" + i;
+                results.add(pool.submit(() -> {
+                    gate.await(3, TimeUnit.SECONDS);
+                    return coordinator.put("key", payload, context).get(3, TimeUnit.SECONDS);
+                }));
+            }
+            for (var result : results) {
+                assertEquals(new Response.Ok(), result.get());
+            }
+        }
+
+        var counters = new HashSet<Long>();
+        for (int i = 0; i < count; i++) {
+            var replicas = deliveries.get("write-" + i);
+            assertEquals(Set.of(9001, 9002, 9003), replicas.keySet());
+            assertEquals(1, Set.copyOf(replicas.values()).size());
+            var clock = replicas.get(9001).version();
+            assertEquals(4L, clock.get("B"));
+            assertTrue(counters.add(clock.get("node1")), "Reused clock " + clock);
+        }
+        for (long counter = 9; counter < 9 + count; counter++) {
+            assertTrue(counters.contains(counter), "Missing counter " + counter);
+        }
+    }
+
+    @Test
+    void invalidContextsNeverReachReplicasOrAdvanceTheCounter() throws Exception {
+        var writes = new ConcurrentLinkedQueue<VersionedValue>();
+        var coordinator = coordinator(3, new NodeClient() {
+            @Override
+            public Response put(String host, int port, String key, VersionedValue item) {
+                writes.add(item);
+                return new Response.Ok();
+            }
+        });
+
+        for (var context : List.of(Map.of("node1", -1L), Map.of("node1", 8L, "B", -3L),
+                Map.of("", 1L), Map.of(" \t", 1L))) {
+            assertThrows(IllegalArgumentException.class, () -> coordinator.put("key", "bad", context));
+        }
+        assertThrows(NullPointerException.class, () -> coordinator.put("key", "bad", null));
+        var nullKey = new HashMap<String, Long>();
+        nullKey.put(null, 1L);
+        assertThrows(NullPointerException.class, () -> coordinator.put("key", "bad", nullKey));
+        var nullValue = new HashMap<String, Long>();
+        nullValue.put("B", null);
+        assertThrows(NullPointerException.class, () -> coordinator.put("key", "bad", nullValue));
+        assertThrows(ArithmeticException.class,
+                () -> coordinator.put("key", "bad", Map.of("node1", Long.MAX_VALUE)));
+        assertTrue(writes.isEmpty());
+
+        var reply = coordinator.put("key", "valid", Map.of("node1", 0L)).get(3, TimeUnit.SECONDS);
+        assertEquals(new Response.Ok(), reply);
+        assertEquals(3, writes.size());
+        var expected = new VersionedValue("valid", Map.of("node1", 1L));
+        writes.forEach(item -> assertEquals(expected, item));
+    }
+
+    @Test
+    void rejectsMissingOrBlankLocalNodeId() {
+        var ring = new ConsistentHashRing(10);
+        var membership = new ClusterMembership();
+        var client = new NodeClient();
+        var config = new ReplicationConfig(3, 2, 2);
+        for (String id : new String[]{null, "", "   "}) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> new Coordinator(id, ring, membership, client, config));
+        }
     }
 
     @Test
     void rejectsInsufficientMembershipBeforeSendingWrites() {
-        var coordinator = new Coordinator(new ConsistentHashRing(10), new ClusterMembership(),
+        var coordinator = new Coordinator("node1", new ConsistentHashRing(10), new ClusterMembership(),
                 new NodeClient(), new ReplicationConfig(3, 2, 2));
-        assertThrows(IllegalStateException.class, () -> coordinator.put("key", value));
+        assertThrows(IllegalStateException.class, () -> coordinator.put("key", value.value(), value.version()));
     }
 
     private NodeClient slowFirstReplica(boolean rejectOthers) {
@@ -65,7 +162,7 @@ class CoordinatorTest {
     @Test
     void twoAcksSucceedWhileThirdIsPending() throws Exception {
         try {
-            var result = coordinator(2, slowFirstReplica(false)).put("key", value);
+            var result = coordinator(2, slowFirstReplica(false)).put("key", value.value(), value.version());
             assertTrue(started.await(3, TimeUnit.SECONDS));
             assertEquals(new Response.Ok(), result.get(3, TimeUnit.SECONDS));
         } finally {
@@ -76,7 +173,7 @@ class CoordinatorTest {
     @Test
     void conflictAndNetworkFailureMakeQuorumImpossibleBeforeThirdReply() throws Exception {
         try {
-            var result = coordinator(2, slowFirstReplica(true)).put("key", value);
+            var result = coordinator(2, slowFirstReplica(true)).put("key", value.value(), value.version());
             assertTrue(started.await(3, TimeUnit.SECONDS));
             var failure = assertThrows(ExecutionException.class, () -> result.get(3, TimeUnit.SECONDS));
             var quorum = assertInstanceOf(QuorumFailureException.class, failure.getCause());
@@ -95,7 +192,7 @@ class CoordinatorTest {
     @Test
     void allThreeRequiredWhenWIsThree() throws Exception {
         try {
-            var result = coordinator(3, slowFirstReplica(false)).put("key", value);
+            var result = coordinator(3, slowFirstReplica(false)).put("key", value.value(), value.version());
             assertTrue(started.await(3, TimeUnit.SECONDS));
             assertThrows(TimeoutException.class, () -> result.get(150, TimeUnit.MILLISECONDS));
             release.countDown();
@@ -120,7 +217,7 @@ class CoordinatorTest {
                 throw new IOException("offline " + port);
             }
         };
-        var result = coordinator(2, client).put("key", value);
+        var result = coordinator(2, client).put("key", value.value(), value.version());
         try {
             assertTrue(started.await(3, TimeUnit.SECONDS));
         } finally {

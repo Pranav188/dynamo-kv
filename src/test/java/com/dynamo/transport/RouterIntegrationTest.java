@@ -15,9 +15,11 @@ import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.SocketException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -38,10 +40,10 @@ class RouterIntegrationTest {
             silent.setSoTimeout(3000);
             ring.addNode("A");
             membership.addNode(new NodeInfo("A", address.getHostAddress(), silent.getLocalPort()));
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(1, 1, 1));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(1, 1, 1));
             var value = new VersionedValue("Pranav", Map.of("A", 1L));
             long start = System.nanoTime();
-            var write = coordinator.put("name", value);
+            var write = coordinator.put("name", "Pranav", Map.of());
             try (var peer = silent.accept()) {
                 peer.setSoTimeout(3000);
                 assertEquals(RequestCodec.encodePut("name", value),
@@ -63,11 +65,45 @@ class RouterIntegrationTest {
             try (var c = new Server("C")) {
                 // Close C before the write but keep its address on the ring.
             }
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, 2));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 2, 2));
             var value = new VersionedValue("Pranav", Map.of("A", 1L));
-            assertEquals(new Response.Ok(), coordinator.put("name", value).get(5, TimeUnit.SECONDS));
+            assertEquals(new Response.Ok(), coordinator.put("name", "Pranav", Map.of()).get(5, TimeUnit.SECONDS));
             for (var node : List.of(a.info, b.info)) {
                 assertEquals(new Response.Values(List.of(value)),
+                        client.get(node.host(), node.port(), "name"));
+            }
+        }
+    }
+
+    @Test
+    void overlappingWritesThroughOneCoordinatorConvergeOnTheHighestCounter() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 2, 3));
+            var writes = new ArrayList<CompletableFuture<Response>>();
+            for (int i = 1; i <= 12; i++) {
+                writes.add(coordinator.put("name", "v" + i, Map.of("B", 4L)));
+            }
+            for (var write : writes) {
+                assertEquals(new Response.Ok(), write.get(5, TimeUnit.SECONDS));
+            }
+            var latest = new VersionedValue("v12", Map.of("A", 12L, "B", 4L));
+            for (var node : List.of(a.info, b.info, c.info)) {
+                assertEquals(new Response.Values(List.of(latest)),
+                        client.get(node.host(), node.port(), "name"));
+            }
+        }
+    }
+
+    @Test
+    void allReplicasReceiveTheSameClockBeyondIntegerRange() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 2, 3));
+            var context = Map.of("A", 2_147_483_647L, "B", 4L);
+            var expected = new VersionedValue("Rahul", Map.of("A", 2_147_483_648L, "B", 4L));
+            assertEquals(new Response.Ok(),
+                    coordinator.put("name", "Rahul", context).get(5, TimeUnit.SECONDS));
+            for (var node : List.of(a.info, b.info, c.info)) {
+                assertEquals(new Response.Values(List.of(expected)),
                         client.get(node.host(), node.port(), "name"));
             }
         }
@@ -79,7 +115,7 @@ class RouterIntegrationTest {
             try (var c = new Server("C")) {
                 // Leave C registered but offline.
             }
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, 2));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 2, 2));
             var older = new VersionedValue("Pranav", Map.of("A", 1L));
             var newer = new VersionedValue("Rahul", Map.of("A", 2L));
             putDirectly(a, older);
@@ -91,9 +127,36 @@ class RouterIntegrationTest {
     }
 
     @Test
+    void resolvedWriteReplacesBothSiblingsOnEveryReplica() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
+            var coordinator = new Coordinator("B", ring, membership, client, new ReplicationConfig(3, 3, 3));
+            var left = new VersionedValue("Rahul", Map.of("A", 2L, "B", 1L));
+            var right = new VersionedValue("Aditya", Map.of("A", 2L, "C", 1L));
+            putDirectly(a, left);
+            putDirectly(b, right);
+            putDirectly(c, right);
+            putDirectly(c, left);
+
+            var reply = coordinator.get("name").get(5, TimeUnit.SECONDS);
+            var siblings = assertInstanceOf(Response.Values.class, reply).values();
+            assertEquals(2, siblings.size());
+            assertEquals(Set.of(left, right), Set.copyOf(siblings));
+
+            assertEquals(new Response.Ok(),
+                    coordinator.putResolved("name", "Resolved", siblings).get(5, TimeUnit.SECONDS));
+            var resolved = new VersionedValue("Resolved", Map.of("A", 2L, "B", 2L, "C", 1L));
+            var expected = new Response.Values(List.of(resolved));
+            for (var node : List.of(a.info, b.info, c.info)) {
+                assertEquals(expected, client.get(node.host(), node.port(), "name"));
+            }
+            assertEquals(expected, coordinator.get("name").get(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void quorumReadPreservesConcurrentSiblingsAndCountsMissingReplica() throws Exception {
         try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 3, 2));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 3, 2));
             var left = new VersionedValue("Rahul", Map.of("A", 2L));
             var right = new VersionedValue("Aditya", Map.of("A", 1L, "C", 1L));
             putDirectly(a, left);
@@ -113,7 +176,7 @@ class RouterIntegrationTest {
             try (var b = new Server("B"); var c = new Server("C")) {
                 // Only A will be able to answer.
             }
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(3, 2, 2));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 2, 2));
             var read = coordinator.get("name");
             var failure = assertThrows(ExecutionException.class, () -> read.get(5, TimeUnit.SECONDS));
             var quorum = assertInstanceOf(QuorumFailureException.class, failure.getCause());
@@ -130,7 +193,7 @@ class RouterIntegrationTest {
             silent.setSoTimeout(3000);
             ring.addNode("A");
             membership.addNode(new NodeInfo("A", address.getHostAddress(), silent.getLocalPort()));
-            var coordinator = new Coordinator(ring, membership, client, new ReplicationConfig(1, 1, 1));
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(1, 1, 1));
             var read = coordinator.get("name");
             try (var peer = silent.accept()) {
                 peer.setSoTimeout(3000);
