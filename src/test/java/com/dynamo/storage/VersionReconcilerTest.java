@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static com.dynamo.storage.VersionReconciler.reconcile;
+import static com.dynamo.storage.VersionReconciler.missingVersions;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -82,5 +83,30 @@ class VersionReconcilerTest {
     private static void assertSiblings(List<VersionedValue> actual, VersionedValue a, VersionedValue b) {
         assertEquals(2, actual.size());
         assertEquals(Set.of(a, b), Set.copyOf(actual));
+    }
+
+    @Test
+    void staleReplicaNeedsNewerVersion() {
+        assertEquals(List.of(left), missingVersions(List.of(old), List.of(left)));
+    }
+
+    @Test
+    void newerReplicaDoesNotNeedAnOlderVersion() {
+        assertEquals(List.of(), missingVersions(List.of(left), List.of(old)));
+    }
+
+    @Test
+    void matchingReplicaNeedsNothing() {
+        assertEquals(List.of(), missingVersions(List.of(left), List.of(left)));
+    }
+
+    @Test
+    void onlyMissingSiblingNeedsRepair() {
+        assertEquals(List.of(right), missingVersions(List.of(left), List.of(left, right)));
+    }
+
+    @Test
+    void emptyReplicaNeedsBothSiblings() {
+        assertEquals(List.of(left, right), missingVersions(List.of(), List.of(left, right)));
     }
 }

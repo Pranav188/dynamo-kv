@@ -46,4 +46,28 @@ public final class VersionReconciler {
         }
         return true;
     }
+
+    public static List<VersionedValue> missingVersions(List<VersionedValue> replicaVersions, List<VersionedValue> reconciledVersions) {
+        Objects.requireNonNull(replicaVersions);
+        Objects.requireNonNull(reconciledVersions);
+
+        List<VersionedValue> missing = new ArrayList<>();
+
+        for (VersionedValue candidate : reconciledVersions) {
+
+            boolean alreadyCovered = false;
+
+            for (VersionedValue existing : replicaVersions) {
+                if (covers(existing.version(), candidate.version())) {
+                    alreadyCovered = true;
+                    break;
+                }
+            }
+            if (!alreadyCovered) {
+                missing.add(candidate);
+            }
+        }
+
+        return List.copyOf(missing);
+    }
 }
