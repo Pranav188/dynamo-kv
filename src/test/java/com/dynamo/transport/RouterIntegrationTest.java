@@ -110,6 +110,34 @@ class RouterIntegrationTest {
     }
 
     @Test
+    void readRepairsStaleAndMissingReplicasWithoutChangingTheClock() throws Exception {
+        try (var a = new Server("A"); var b = new Server("B"); var c = new Server("C")) {
+            var coordinator = new Coordinator("A", ring, membership, client, new ReplicationConfig(3, 3, 2));
+            putDirectly(a, new VersionedValue("old", Map.of("B", 1L)));
+            var latest = new VersionedValue("new", Map.of("B", 2L));
+            putDirectly(b, latest);
+            var expected = new Response.Values(List.of(latest));
+            assertEquals(expected, coordinator.get("name").get(5, TimeUnit.SECONDS));
+
+            awaitVersions(a.info, latest);
+            awaitVersions(c.info, latest);
+        }
+    }
+
+    // Poll directly so verification cannot trigger another repair.
+    private void awaitVersions(NodeInfo node, VersionedValue... expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        Response actual;
+        do {
+            actual = client.get(node.host(), node.port(), "name");
+            if (actual instanceof Response.Values found && found.values().size() == expected.length
+                    && Set.copyOf(found.values()).equals(Set.of(expected))) return;
+            Thread.sleep(10);
+        } while (System.nanoTime() < deadline);
+        fail("Expected " + List.of(expected) + " on " + node.id() + " but saw " + actual);
+    }
+
+    @Test
     void quorumReadDiscardsStaleVersionWithOneReplicaOffline() throws Exception {
         try (var a = new Server("A"); var b = new Server("B")) {
             try (var c = new Server("C")) {
@@ -123,6 +151,7 @@ class RouterIntegrationTest {
 
             assertEquals(new Response.Values(List.of(newer)),
                     coordinator.get("name").get(5, TimeUnit.SECONDS));
+            awaitVersions(a.info, newer);
         }
     }
 
@@ -166,6 +195,9 @@ class RouterIntegrationTest {
             var versions = assertInstanceOf(Response.Values.class, reply).values();
             assertEquals(2, versions.size());
             assertEquals(Set.of(left, right), Set.copyOf(versions));
+            for (var node : List.of(a.info, b.info, c.info)) {
+                awaitVersions(node, left, right);
+            }
             assertEquals(new Response.NotFound(), coordinator.get("missing").get(5, TimeUnit.SECONDS));
         }
     }

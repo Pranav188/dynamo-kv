@@ -101,6 +101,36 @@ public class Coordinator {
         }, executor).orTimeout(RPC_TIMEOUT_MS, TimeUnit.MILLISECONDS);
     }
 
+    private void repairReplicas(String key, Map<String, List<VersionedValue>> replicaVersions,
+                                List<VersionedValue> reconciledVersions) {
+        for (var entry : replicaVersions.entrySet()) {
+            String nodeId = entry.getKey();
+            List<VersionedValue> existing = entry.getValue();
+
+            List<VersionedValue> missing = VersionReconciler.missingVersions(existing, reconciledVersions);
+            if (missing.isEmpty()) {
+                continue;
+            }
+
+            NodeInfo node;
+            try {
+                node = membership.getNode(nodeId);
+            } catch (IllegalArgumentException removed) {
+                // The replica left the cluster after answering the read.
+                continue;
+            }
+
+            for (VersionedValue value : missing) {
+                sendAsyncPut(node, key, value).whenComplete((response, error) -> {
+                    if (error != null || !(response instanceof Response.Ok)) {
+                        Throwable cause = failureCause(response, error);
+                        System.err.println("Read repair failed for node " + nodeId + ": " + cause);
+                    }
+                });
+            }
+        }
+    }
+
     public CompletableFuture<Response> put(
             String key,
             String value,
@@ -147,7 +177,7 @@ public class Coordinator {
 
     public CompletableFuture<Response> get(String key) {
         List<NodeInfo> replicas = resolveReplicas(key);
-        ReadQuorum quorum = new ReadQuorum();
+        ReadQuorum quorum = new ReadQuorum(key);
         for (NodeInfo node : replicas) {
             sendAsyncGet(node, key).whenComplete((response, error) ->
                     quorum.record(node.id(), response, error));
@@ -184,6 +214,10 @@ public class Coordinator {
 
     private final class ReadQuorum {
 
+        private final String key;
+
+        private final Map<String, List<VersionedValue>> replicaVersions = new HashMap<>();
+
         private final CompletableFuture<Response> result = new CompletableFuture<>();
 
         private final Map<String, Throwable> failures = new HashMap<>();
@@ -192,43 +226,71 @@ public class Coordinator {
 
         private int successes;
 
-        private synchronized void record(String nodeId, Response response, Throwable error) {
+        private ReadQuorum(String key) {
+            this.key = key;
+        }
 
-            if (result.isDone()) {
-                return;
-            }
+        // responsible for processing the outcome of each individual replica's GET request
+        private void record(String nodeId, Response response, Throwable error) {
+            Map<String, List<VersionedValue>> replicaSnapshot;
+            List<VersionedValue> versionSnapshot;
 
-            if (error == null && response instanceof Response.Values values) {
-                try {
-                    for (VersionedValue value : values.values()) {
-                        versions = VersionReconciler.reconcile(versions, value);
-                    }
-                } catch (IllegalStateException e) {
-                    result.completeExceptionally(e);
+            synchronized (this) {
+                if (result.isCompletedExceptionally()) {
                     return;
                 }
 
-                successes++;
-            } else if (error == null && response instanceof Response.NotFound) {
-                successes++;
-            } else {
-                Throwable cause = failureCause(response, error);
-                failures.put(nodeId, cause);
+                boolean lateResponse = result.isDone();
 
-                if (config.n() - failures.size() < config.r()) {
-                    result.completeExceptionally(
-                            QuorumFailureException.forRead(config.r(), successes, failures, cause));
-                }
-                return;
-            }
+                if (error == null && response instanceof Response.Values values) {
+                    try {
+                        replicaVersions.put(nodeId, values.values());
+                        for (VersionedValue value : values.values()) {
+                            versions = VersionReconciler.reconcile(versions, value);
+                        }
+                    } catch (IllegalStateException e) {
+                        result.completeExceptionally(e);
+                        return;
+                    }
 
-            if (successes >= config.r()) {
-                if (versions.isEmpty()) {
-                    result.complete(new Response.NotFound());
+                    successes++;
+                } else if (error == null && response instanceof Response.NotFound) {
+                    replicaVersions.put(nodeId, List.of());
+                    successes++;
                 } else {
-                    result.complete(new Response.Values(versions));
+                    Throwable cause = failureCause(response, error);
+                    failures.put(nodeId, cause);
+
+                    if (config.n() - failures.size() < config.r()) {
+                        result.completeExceptionally(
+                                QuorumFailureException.forRead(config.r(), successes, failures, cause));
+                    }
+                    return;
                 }
-            }
+
+                if (successes < config.r()) {
+                    return;
+                }
+
+                if (versions.isEmpty()) {
+                    if (!lateResponse) {
+                        result.complete(new Response.NotFound());
+                    }
+                    return;
+                }
+
+                replicaSnapshot = Map.copyOf(replicaVersions);
+                versionSnapshot = List.copyOf(versions);
+
+                if (!lateResponse) {
+                    if (!result.complete(new Response.Values(versionSnapshot))) {
+                        return;
+                    }
+                }
+
+            } // Release monitor
+
+            repairReplicas(key, replicaSnapshot, versionSnapshot);
         }
     }
 

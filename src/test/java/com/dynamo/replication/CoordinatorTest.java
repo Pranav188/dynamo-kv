@@ -230,9 +230,115 @@ class CoordinatorTest {
                 assertEquals("offline 900" + id.substring(4), cause.getMessage()));
     }
 
-    // The third replica stays pending until the test releases it.
+    private void verifyLateRepair(Response initial, Response late, Map<Integer, VersionedValue> expected,
+                                  boolean failRepair) throws Exception {
+        var repairs = new LinkedBlockingQueue<Map.Entry<Integer, VersionedValue>>();
+        var client = new NodeClient() {
+            @Override
+            public Response get(String host, int port, String key) throws IOException {
+                if (port != 9003) return initial;
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                return late;
+            }
+
+            @Override
+            public Response put(String host, int port, String key, VersionedValue item) throws IOException {
+                repairs.add(Map.entry(port, item));
+                if (failRepair) throw new IOException("simulated repair failure");
+                return new Response.Ok();
+            }
+        };
+
+        var read = coordinator(2, client).get("key");
+        assertEquals(initial, read.get(1, TimeUnit.SECONDS));
+        assertTrue(repairs.isEmpty());
+        release.countDown();
+        var remaining = new HashMap<>(expected);
+        while (!remaining.isEmpty()) {
+            var repair = repairs.poll(2, TimeUnit.SECONDS);
+            assertNotNull(repair, "Missing repairs: " + remaining);
+            assertEquals(remaining.remove(repair.getKey()), repair.getValue());
+        }
+        assertEquals(initial, read.join());
+    }
+
+    @Test
+    void lateStaleReplicaReceivesCurrentVersion() throws Exception {
+        var newer = new VersionedValue("new", Map.of("A", 2L));
+        verifyLateRepair(new Response.Values(List.of(newer)), new Response.Values(List.of(value)),
+                Map.of(9003, newer), false);
+    }
+
+    @Test
+    void lateNewerVersionRepairsBothEarlierReplicas() throws Exception {
+        var newer = new VersionedValue("new", Map.of("A", 2L));
+        verifyLateRepair(new Response.Values(List.of(value)), new Response.Values(List.of(newer)),
+                Map.of(9001, newer, 9002, newer), false);
+    }
+
+    @Test
+    void lateSiblingTriggersRepairInBothDirections() throws Exception {
+        var sibling = new VersionedValue("other", Map.of("B", 1L));
+        verifyLateRepair(new Response.Values(List.of(value)), new Response.Values(List.of(sibling)),
+                Map.of(9001, sibling, 9002, sibling, 9003, value), false);
+    }
+
+    @Test
+    void lateValueRepairsEarlierMissingReplies() throws Exception {
+        verifyLateRepair(new Response.NotFound(), new Response.Values(List.of(value)),
+                Map.of(9001, value, 9002, value), false);
+    }
+
+    @Test
+    void failedRepairOfLateMissingReplicaLeavesReadSuccessful() throws Exception {
+        verifyLateRepair(new Response.Values(List.of(value)), new Response.NotFound(),
+                Map.of(9003, value), true);
+    }
+
+    @Test
+    void readCompletesWhileRepairIsBlocked() throws Exception {
+        var repairing = new CompletableFuture<Integer>();
+        var client = new NodeClient() {
+            @Override
+            public Response get(String host, int port, String key) throws IOException {
+                if (port == 9003) throw new IOException("offline");
+                if (port == 9002) return new Response.NotFound();
+                return new Response.Values(List.of(value));
+            }
+
+            @Override
+            public Response put(String host, int port, String key, VersionedValue item) throws IOException {
+                repairing.complete(port);
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+                return new Response.Ok();
+            }
+        };
+        try {
+            var result = coordinator(2, client).get("key");
+            assertEquals(9002, repairing.get(1, TimeUnit.SECONDS));
+            assertEquals(new Response.Values(List.of(value)), result.get(1, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+        }
+    }
+
     private CompletableFuture<Response> read(Response first, Response second) {
         return coordinator(2, new NodeClient() {
+            @Override
+            public Response put(String host, int port, String key, VersionedValue item) {
+                return new Response.Ok();
+            }
+
             @Override
             public Response get(String host, int port, String key) throws IOException {
                 started.countDown();
